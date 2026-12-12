@@ -124,13 +124,62 @@ public class HouseLayoutTest
 	{
 		HouseLayout layout = new HouseLayout(house());
 		assertNull(layout.entry(HouseLayout.PORTAL));
-		layout.arrived(HouseLayout.PORTAL, 52, 50, 0);
-		assertArrayEquals(new int[]{52, 50, 0}, layout.entry(HouseLayout.PORTAL));
+		layout.arrived(HouseLayout.PORTAL, 52, 50, 0, -320);
+		assertArrayEquals(new int[]{52, 50, 0, -320}, layout.entry(HouseLayout.PORTAL));
 		assertNull(layout.entry(HouseLayout.GARDEN));
 		assertTrue(layout.sameChunks(house()));
 		int[][][] rebuilt = house();
 		rebuilt[0][8][6] = HouseLayout.pack(237, 713, 0, 0);
 		assertFalse(layout.sameChunks(rebuilt));
+	}
+
+	@Test
+	public void objectsSeenOnAVisit()
+	{
+		HouseLayout layout = new HouseLayout(house());
+		int[] altar = {13179, 50, 51, 0, 49, 50, 10, 1, -320};
+		int[] lectern = {13648, 40, 40, 0, 40, 40, 10, 0, -320};
+		assertTrue(layout.sawObjects(list(new int[]{13179, 50, 51, 0}, new int[]{13648, 40, 40, 0}),
+			list(altar, lectern)));
+		assertArrayEquals(altar, layout.object(13179, 50, 51, 0));
+		assertNull(layout.object(13179, 50, 52, 0));
+		// seen again the same: nothing new
+		assertFalse(layout.sawObjects(list(new int[]{13179, 50, 51, 0}), list(altar.clone())));
+		// the altar turned, the lectern out of sight this visit: the altar is replaced, the lectern kept
+		int[] turned = {13179, 50, 51, 0, 50, 49, 10, 2, -320};
+		assertTrue(layout.sawObjects(list(new int[]{13179, 50, 51, 0}), list(turned)));
+		assertArrayEquals(turned, layout.object(13179, 50, 51, 0));
+		assertArrayEquals(lectern, layout.object(13648, 40, 40, 0));
+		assertFalse(layout.isMissing(13648, 40, 40, 0));
+		// looked for and not there any more (rebuilt as something else): forgotten, and saved as missing
+		assertTrue(layout.sawObjects(list(new int[]{13648, 40, 40, 0}), new ArrayList<>()));
+		assertNull(layout.object(13648, 40, 40, 0));
+		assertTrue(layout.isMissing(13648, 40, 40, 0));
+		assertFalse(layout.sawObjects(list(new int[]{13648, 40, 40, 0}), new ArrayList<>()));
+		// built again: found, no longer missing
+		assertTrue(layout.sawObjects(list(new int[]{13648, 40, 40, 0}), list(lectern)));
+		assertFalse(layout.isMissing(13648, 40, 40, 0));
+		layout.sawObjects(list(new int[]{1, 2, 3, 0}), new ArrayList<>());
+		assertTrue(layout.isMissing(1, 2, 3, 0));
+		// unmarked in Object Markers since: forgotten, so the saved list never outgrows the markers
+		assertTrue(layout.forgetUnmarked(0, list(new int[]{13179, 50, 51})));
+		assertArrayEquals(turned, layout.object(13179, 50, 51, 0));
+		assertNull(layout.object(13648, 40, 40, 0));
+		assertFalse(layout.isMissing(1, 2, 3, 0));
+		assertFalse(layout.forgetUnmarked(0, list(new int[]{13179, 50, 51})));
+		// other planes are left alone
+		assertFalse(layout.forgetUnmarked(1, new ArrayList<>()));
+		assertArrayEquals(turned, layout.object(13179, 50, 51, 0));
+	}
+
+	private static List<int[]> list(int[]... rows)
+	{
+		List<int[]> out = new ArrayList<>();
+		for (int[] r : rows)
+		{
+			out.add(r);
+		}
+		return out;
 	}
 
 	@Test

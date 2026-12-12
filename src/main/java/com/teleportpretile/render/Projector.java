@@ -44,6 +44,16 @@ public final class Projector
 	/** Canvas {x, y} of local point (x, y) at height z, or null when it is behind or too close to the camera. */
 	public double[] project(double x, double y, double z)
 	{
+		double[] out = new double[2];
+		return project(x, y, z, out) ? out : null;
+	}
+
+	/**
+	 * Canvas x and y of local point (x, y) at height z, into {@code out}, for many points a frame without making an
+	 * array for each; false (and {@code out} unchanged) when it is behind or too close to the camera.
+	 */
+	public boolean project(double x, double y, double z, double[] out)
+	{
 		double fx = x - camX;
 		double fy = y - camY;
 		double fz = z - camZ;
@@ -53,11 +63,10 @@ public final class Projector
 		double z1 = y1 * pitchCos + fz * pitchSin;
 		if (z1 < 50)
 		{
-			return null;
+			return false;
 		}
-		return new double[]{
-			viewportWidth / 2.0 + x1 * scale / z1 + viewportX,
-			viewportHeight / 2.0 + y2 * scale / z1 + viewportY
-		};
+		out[0] = viewportWidth / 2.0 + x1 * scale / z1 + viewportX;
+		out[1] = viewportHeight / 2.0 + y2 * scale / z1 + viewportY;
+		return true;
 	}
 }

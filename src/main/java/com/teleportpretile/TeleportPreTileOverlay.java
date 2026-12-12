@@ -1,7 +1,13 @@
 package com.teleportpretile;
 
+import com.teleportpretile.data.Footprint;
+import com.teleportpretile.data.ObjectStyle;
 import com.teleportpretile.data.Teleport;
+import com.teleportpretile.data.TileHeights;
+import com.teleportpretile.render.Hull;
+import com.teleportpretile.render.ObjectShape;
 import com.teleportpretile.render.Projector;
+import com.teleportpretile.render.Silhouette;
 import java.awt.BasicStroke;
 import java.awt.Color;
 import java.awt.Dimension;
@@ -42,6 +48,11 @@ class TeleportPreTileOverlay extends Overlay
 	private final TeleportPreTilePlugin plugin;
 	private final TeleportPreTileConfig config;
 	private final ConfigManager configManager;
+	/** Draws outline-style objects, keeping its buffers while a preview is shown. */
+	private final Silhouette silhouette = new Silhouette();
+	/** Each object's points on screen this frame, kept and reused while a preview is shown. */
+	private Projected projected;
+	private final double[] point = new double[2];
 
 	@Inject
 	TeleportPreTileOverlay(Client client, TeleportPreTilePlugin plugin, TeleportPreTileConfig config,
@@ -138,10 +149,10 @@ class TeleportPreTileOverlay extends Overlay
 		return s;
 	}
 
-	/** Whether the colour overrides apply to a marker with this outline colour (see Override threshold). */
+	/** Whether the colour overrides apply to a marker with this outline colour (see Override when). */
 	private boolean overridden(Color own)
 	{
-		return !config.overrideThreshold() || config.overrideWhen().matches(own.getAlpha(), config.threshold());
+		return config.overrideWhen().matches(own.getAlpha(), config.threshold());
 	}
 
 	/** The outline colour drawn for a marker of this colour; overrides change only this plugin's drawing. */
@@ -169,7 +180,7 @@ class TeleportPreTileOverlay extends Overlay
 	TeleportPreTilePlugin.Ghost shownGhost()
 	{
 		TeleportPreTilePlugin.Ghost ghost = plugin.getGhost();
-		if (ghost == null || ghost.getMarkers().isEmpty()
+		if (ghost == null || (ghost.getMarkers().isEmpty() && ghost.getObjects().isEmpty())
 			|| (!config.showOnClick() && !ghost.getTracker().isStarted()))
 		{
 			return null;
@@ -209,6 +220,9 @@ class TeleportPreTileOverlay extends Overlay
 		TeleportPreTilePlugin.Ghost ghost = shownGhost();
 		if (ghost == null)
 		{
+			// no preview: let go of the outline drawing's and the points' buffers
+			silhouette.release();
+			projected = null;
 			return null;
 		}
 		LocalPoint here = anchor();
@@ -230,6 +244,8 @@ class TeleportPreTileOverlay extends Overlay
 		Object aa = g.getRenderingHint(RenderingHints.KEY_ANTIALIASING);
 		g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
 
+		// objects first, so tile markers on the same tiles are drawn on top
+		renderObjects(g, ghost, here, z, projector, blur, blurTiles);
 
 		for (GroundMarkerReader.Marker m : markers)
 		{
@@ -269,6 +285,208 @@ class TeleportPreTileOverlay extends Overlay
 	}
 
 	/**
+	 * The destination's marked objects, each drawn in the styles chosen for it in Object Markers (its model's hull,
+	 * outline or click box, or its tiles), with the object settings' opacity, thickness and colour overrides. An object
+	 * whose model isn't known is drawn as its tiles whatever its style. The Object Markers data is only ever read.
+	 */
+	private void renderObjects(Graphics2D g, TeleportPreTilePlugin.Ghost ghost, LocalPoint here, int z,
+		Projector projector, boolean blur, double blurTiles)
+	{
+		List<TeleportPreTilePlugin.ObjectPreview> objects = ghost.getObjects();
+		if (objects.isEmpty())
+		{
+			return;
+		}
+		double opacity = config.objectOpacity() / 100.0;
+		Color defaultColor = configManager.getConfiguration(ObjectMarkerReader.GROUP, "markerColor", Color.class);
+		if (defaultColor == null)
+		{
+			defaultColor = Color.YELLOW;
+		}
+		float width = config.objectLineThickness();
+		if (width <= 0)
+		{
+			Double saved = configManager.getConfiguration(ObjectMarkerReader.GROUP, "borderWidth", Double.class);
+			width = saved == null ? 2f : saved.floatValue();
+		}
+		Stroke stroke = new BasicStroke(width);
+		// Object Markers draws tiles no thicker than 2 pixels
+		Stroke tileStroke = new BasicStroke(Math.min(width, 2));
+		for (TeleportPreTilePlugin.ObjectPreview o : objects)
+		{
+			Color own = o.getBorderColor() != null ? o.getBorderColor() : defaultColor;
+			boolean overridden = config.objectOverrideWhen().matches(own.getAlpha(), config.objectThreshold());
+			Color color = overridden && config.overrideObjectColour() ? config.objectColour() : own;
+			Color drawn = withAlpha(color, color.getAlpha() * opacity);
+			boolean fillOverride = overridden && config.overrideObjectFill();
+			// Object Markers' fills for objects without their own: the hull a faint black, the rest the border colour
+			// at 1/12 its opacity
+			Color hullFill = fillOverride ? config.objectFillColour()
+				: o.getFillColor() != null ? o.getFillColor() : new Color(0, 0, 0, 50);
+			Color boxFill = fillOverride ? config.objectFillColour()
+				: o.getFillColor() != null ? o.getFillColor() : withAlpha(own, own.getAlpha() / 12.0);
+
+			int styles = o.getStyles();
+			ObjectShape shape = o.getShape();
+			Projected p = shape == null ? null : project(projector, here, z, shape);
+			Polygon foot = footprint(projector, here, ghost, o.getFootprint(), z);
+			// the blur reaches a share of a tile's size on screen
+			double reach = foot == null ? 0 : blurTiles * tileSize(foot) / o.getFootprint().getWidth();
+			if (p != null && (styles & ObjectStyle.HULL) != 0)
+			{
+				shapeOutline(g, Hull.of(p.x, p.y, p.n), hullFill, drawn, stroke, opacity, blur, reach, width);
+			}
+			if (p != null && (styles & ObjectStyle.CLICKBOX) != 0)
+			{
+				shapeOutline(g, clickbox(projector, here, z, shape), boxFill, drawn, stroke, opacity, blur, reach,
+					width);
+			}
+			if (p != null && (styles & ObjectStyle.OUTLINE) != 0)
+			{
+				silhouette.draw(g, shape, p.allX, p.allY, p.shown, drawn, Math.max(1, Math.round(width)),
+					blur ? reach : 0, BLUR_PEAK);
+			}
+			if ((styles & ObjectStyle.TILE) != 0 || p == null)
+			{
+				shapeOutline(g, foot, boxFill, drawn, tileStroke, opacity, blur, reach, Math.min(width, 2));
+			}
+		}
+	}
+
+	/** Fills a shape, blurs it (random landings) and draws its outline. */
+	private static void shapeOutline(Graphics2D g, Polygon poly, Color fill, Color outline, Stroke stroke,
+		double opacity, boolean blur, double blurReach, float width)
+	{
+		if (poly == null)
+		{
+			return;
+		}
+		g.setColor(withAlpha(fill, fill.getAlpha() * opacity));
+		g.fill(poly);
+		if (blur)
+		{
+			// the outline colour already has the opacity in it
+			drawBlur(g, poly, blurReach, outline, 1, width);
+		}
+		g.setStroke(stroke);
+		g.setColor(outline);
+		g.draw(poly);
+	}
+
+	/**
+	 * A model's vertices on screen: all of them by index ({@code shown} false behind the camera), and the shown ones.
+	 * Arrays at least as long as the model's vertices (reused from object to object and frame to frame).
+	 */
+	private static final class Projected
+	{
+		final int[] allX;
+		final int[] allY;
+		final boolean[] shown;
+		final int[] x;
+		final int[] y;
+		int n;
+
+		Projected(int size)
+		{
+			allX = new int[size];
+			allY = new int[size];
+			shown = new boolean[size];
+			x = new int[size];
+			y = new int[size];
+		}
+	}
+
+	/**
+	 * The model's vertices on screen, placed from the player as the tiles are; null when none is in front. The result
+	 * is reused: use it before projecting the next object.
+	 */
+	private Projected project(Projector projector, LocalPoint here, int z, ObjectShape s)
+	{
+		int count = s.vertexCount();
+		if (projected == null || projected.allX.length < count)
+		{
+			projected = new Projected(count);
+		}
+		Projected p = projected;
+		p.n = 0;
+		double[] c = point;
+		for (int i = 0; i < count; i++)
+		{
+			p.shown[i] = projector.project(here.getX() + s.x(i), here.getY() + s.y(i), z + s.h(i), c);
+			if (!p.shown[i])
+			{
+				continue;
+			}
+			int sx = (int) Math.round(c[0]);
+			int sy = (int) Math.round(c[1]);
+			p.allX[i] = sx;
+			p.allY[i] = sy;
+			p.x[p.n] = sx;
+			p.y[p.n] = sy;
+			p.n++;
+		}
+		return p.n == 0 ? null : p;
+	}
+
+	/** The click box: the hull of the 8 corners of the box around the model, as the game's own click box is made. */
+	private static Polygon clickbox(Projector projector, LocalPoint here, int z, ObjectShape s)
+	{
+		float[] b = s.bounds();
+		int[] xs = new int[8];
+		int[] ys = new int[8];
+		int n = 0;
+		for (int i = 0; i < 8; i++)
+		{
+			double[] c = projector.project(here.getX() + b[(i & 1)], here.getY() + b[2 + (i >> 1 & 1)],
+				z + b[4 + (i >> 2 & 1)]);
+			if (c != null)
+			{
+				xs[n] = (int) Math.round(c[0]);
+				ys[n] = (int) Math.round(c[1]);
+				n++;
+			}
+		}
+		return Hull.of(xs, ys, n);
+	}
+
+	/**
+	 * The outline on screen of the footprint's tiles, placed from the player as the tile markers are, its corners
+	 * raised or lowered by the learned heights of the corner tiles (flat where none were learned).
+	 */
+	private static Polygon footprint(Projector projector, LocalPoint here, TeleportPreTilePlugin.Ghost ghost, Footprint f,
+		int z)
+	{
+		int dx0 = f.getX() - ghost.getCenterX();
+		int dy0 = f.getY() - ghost.getCenterY();
+		int dx1 = dx0 + f.getWidth() - 1;
+		int dy1 = dy0 + f.getHeight() - 1;
+		double west = here.getX() + dx0 * TILE - HALF_TILE;
+		double south = here.getY() + dy0 * TILE - HALF_TILE;
+		double east = here.getX() + dx1 * TILE + HALF_TILE;
+		double north = here.getY() + dy1 * TILE + HALF_TILE;
+		TileHeights h = ghost.getHeights();
+		// TileHeights' corner order: (-x,-y), (+x,-y), (+x,+y), (-x,+y)
+		int sw = h == null ? 0 : h.at(dx0, dy0)[0];
+		int se = h == null ? 0 : h.at(dx1, dy0)[1];
+		int ne = h == null ? 0 : h.at(dx1, dy1)[2];
+		int nw = h == null ? 0 : h.at(dx0, dy1)[3];
+		double[] a = projector.project(west, south, z + sw);
+		double[] b = projector.project(east, south, z + se);
+		double[] c = projector.project(east, north, z + ne);
+		double[] d = projector.project(west, north, z + nw);
+		if (a == null || b == null || c == null || d == null)
+		{
+			return null;
+		}
+		Polygon p = new Polygon();
+		p.addPoint((int) Math.round(a[0]), (int) Math.round(a[1]));
+		p.addPoint((int) Math.round(b[0]), (int) Math.round(b[1]));
+		p.addPoint((int) Math.round(c[0]), (int) Math.round(c[1]));
+		p.addPoint((int) Math.round(d[0]), (int) Math.round(d[1]));
+		return p;
+	}
+
+	/**
 	 * A soft glow around the outline that fades out like a bell curve (a gaussian blur) over {@code reachPx} pixels on
 	 * each side. It is drawn as the outline with ever narrower strokes on top of each other, the widest the faintest,
 	 * with each stroke's opacity worked out so the piled-up strokes give the curve's opacity at that distance. The
@@ -276,6 +494,11 @@ class TeleportPreTileOverlay extends Overlay
 	 */
 	static void drawBlur(Graphics2D g, Polygon outline, double reachPx, Color color, double opacity, float lineWidth)
 	{
+		if (reachPx <= 0)
+		{
+			// a blur distance of 0: no blur
+			return;
+		}
 		double[] a = blurLayerAlphas(reachPx);
 		int n = a.length;
 		int baseAlpha = color.getAlpha();

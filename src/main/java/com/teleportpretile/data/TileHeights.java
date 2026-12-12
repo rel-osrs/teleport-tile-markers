@@ -41,18 +41,12 @@ public final class TileHeights
 	 */
 	public static TileHeights learn(int cx, int cy, int[][] marked, Ground ground)
 	{
-		int sum = 0;
-		for (int c = 0; c < 4; c++)
+		Integer landing = middle(cx, cy, ground);
+		if (landing == null)
 		{
-			Integer h = ground.corner(cx, cy, c);
-			if (h == null)
-			{
-				return null;
-			}
-			sum += h;
+			return null;
 		}
-		// the middle of a tile is the mean of its corners (the game blends a tile's corners)
-		int middle = Math.round(sum / 4f);
+		int middle = landing;
 		Map<Long, int[]> out = new HashMap<>();
 		for (int[] xy : marked)
 		{
@@ -76,6 +70,25 @@ public final class TileHeights
 			}
 		}
 		return new TileHeights(out);
+	}
+
+	/**
+	 * The height of the middle of tile (x, y), which heights are kept relative to: the mean of its corners (the game
+	 * blends a tile's corners). Null when the tile isn't loaded.
+	 */
+	public static Integer middle(int x, int y, Ground ground)
+	{
+		int sum = 0;
+		for (int c = 0; c < 4; c++)
+		{
+			Integer h = ground.corner(x, y, c);
+			if (h == null)
+			{
+				return null;
+			}
+			sum += h;
+		}
+		return Math.round(sum / 4f);
 	}
 
 	/** The corners' heights of the tile (dx, dy) tiles from the landing tile, relative to it. Never null. */

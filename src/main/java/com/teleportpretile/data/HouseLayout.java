@@ -25,8 +25,26 @@ public final class HouseLayout
 
 	/** The instance's template chunks, [plane][chunk x][chunk y], as the client gives them. */
 	int[][][] chunks;
-	/** Arrival tiles by entry ({@link #PORTAL}, {@link #GARDEN}): {scene x, scene y, plane}. */
+	/**
+	 * Arrival tiles by entry ({@link #PORTAL}, {@link #GARDEN}): {scene x, scene y, plane, ground height at the tile's
+	 * middle} (the height is missing from layouts saved before it was added).
+	 */
 	Map<String, int[]> entries = new HashMap<>();
+	/**
+	 * The player's marked objects as seen on the last visits: an instance's objects aren't in the game's map data, so
+	 * where each stands and which way it faces is learned when the player is there. Each is {@link #OBJECT_FIELDS}
+	 * numbers: object id, then the scene tile under its middle and its plane (as Object Markers saves it), then its
+	 * south-west scene tile, its type, its orientation and the ground's height it stands at.
+	 */
+	List<int[]> objects = new ArrayList<>();
+	/**
+	 * Marked objects looked for on the last visits and not there ({id, middle x, middle y, plane}): marked in a room
+	 * the house no longer has them in, so the Object Markers plugin doesn't draw them either.
+	 */
+	List<int[]> missing = new ArrayList<>();
+
+	/** The numbers saved for each object (see {@link #objects}). */
+	public static final int OBJECT_FIELDS = 9;
 
 	public HouseLayout()
 	{
@@ -37,10 +55,105 @@ public final class HouseLayout
 		this.chunks = chunks;
 	}
 
-	/** Records where the player arrived for this entry. */
-	public void arrived(String entry, int sceneX, int sceneY, int plane)
+	/** Records where the player arrived for this entry, and the ground's height at the tile's middle. */
+	public void arrived(String entry, int sceneX, int sceneY, int plane, int height)
 	{
-		entries.put(entry, new int[]{sceneX, sceneY, plane});
+		entries.put(entry, new int[]{sceneX, sceneY, plane, height});
+	}
+
+	/**
+	 * The marked object with this id whose middle is on this scene tile, as last seen: {@link #objects}' numbers, or
+	 * null when it wasn't seen.
+	 */
+	public int[] object(int id, int middleX, int middleY, int plane)
+	{
+		if (objects == null)
+		{
+			return null;
+		}
+		for (int[] o : objects)
+		{
+			if (o.length == OBJECT_FIELDS && sameObject(o, id, middleX, middleY, plane))
+			{
+				return o;
+			}
+		}
+		return null;
+	}
+
+	/** True when this marked object was looked for on the last visit it was in sight, and wasn't there. */
+	public boolean isMissing(int id, int middleX, int middleY, int plane)
+	{
+		return missing != null && missing.stream().anyMatch(o -> o.length == 4 && sameObject(o, id, middleX, middleY, plane));
+	}
+
+	/**
+	 * Forgets what was saved for marked objects on this plane that aren't marked any more: {@code marked} holds every
+	 * marked object the house has on it now ({id, middle x, middle y}), in sight or not. Keeps the saved list no longer
+	 * than the player's markers.
+	 *
+	 * @return true when anything was forgotten
+	 */
+	public boolean forgetUnmarked(int plane, List<int[]> marked)
+	{
+		java.util.function.Predicate<int[]> unmarked = o -> o.length < 4 || o[3] == plane
+			&& marked.stream().noneMatch(m -> o[0] == m[0] && o[1] == m[1] && o[2] == m[2]);
+		boolean a = objects != null && objects.removeIf(unmarked);
+		boolean b = missing != null && missing.removeIf(unmarked);
+		return a || b;
+	}
+
+	/**
+	 * Records the marked objects looked for on this visit: each in {@code checked} ({id, middle x, middle y, plane})
+	 * forgets what was saved for it, then each in {@code found} (full {@link #objects} numbers) is saved, and the rest
+	 * of {@code checked} are saved as missing. Objects not looked for (out of sight this visit) are kept.
+	 *
+	 * @return true when anything changed
+	 */
+	public boolean sawObjects(List<int[]> checked, List<int[]> found)
+	{
+		if (objects == null)
+		{
+			objects = new ArrayList<>();
+		}
+		if (missing == null)
+		{
+			missing = new ArrayList<>();
+		}
+		List<int[]> before = new ArrayList<>(objects);
+		List<int[]> missingBefore = new ArrayList<>(missing);
+		for (int[] c : checked)
+		{
+			objects.removeIf(o -> o.length != OBJECT_FIELDS || sameObject(o, c[0], c[1], c[2], c[3]));
+			missing.removeIf(o -> o.length != 4 || sameObject(o, c[0], c[1], c[2], c[3]));
+			if (found.stream().noneMatch(f -> sameObject(f, c[0], c[1], c[2], c[3])))
+			{
+				missing.add(c);
+			}
+		}
+		objects.addAll(found);
+		return !sameRows(before, objects) || !sameRows(missingBefore, missing);
+	}
+
+	private static boolean sameRows(List<int[]> a, List<int[]> b)
+	{
+		if (a.size() != b.size())
+		{
+			return false;
+		}
+		for (int[] o : a)
+		{
+			if (b.stream().noneMatch(n -> java.util.Arrays.equals(n, o)))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static boolean sameObject(int[] o, int id, int middleX, int middleY, int plane)
+	{
+		return o[0] == id && o[1] == middleX && o[2] == middleY && o[3] == plane;
 	}
 
 	/** The arrival tile {scene x, scene y, plane} for this entry, or null when never seen. */

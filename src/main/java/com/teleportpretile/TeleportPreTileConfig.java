@@ -22,6 +22,8 @@ public interface TeleportPreTileConfig extends Config
 	String LAST_DESTINATION_PREFIX = "lastDestination.";
 	/** The Forget learned data checkbox: ticking it asks, then forgets, then unticks itself. */
 	String FORGET_LEARNED = "forgetLearned";
+	String SHOW_TILE_MARKERS = "showTileMarkers";
+	String SHOW_OBJECT_MARKERS = "showObjectMarkers";
 
 	@ConfigItem(
 		keyName = "showOnClick",
@@ -38,10 +40,10 @@ public interface TeleportPreTileConfig extends Config
 	@ConfigItem(
 		keyName = "drawDistance",
 		name = "Draw distance",
-		description = "Show tile markers up to this many tiles from<br>where you will land.",
+		description = "Show tile markers up to this many tiles from<br>where you will land. 0: only the landing tile.",
 		position = 2
 	)
-	@Range(min = 1, max = 100)
+	@Range(min = 0, max = 100)
 	default int drawDistance()
 	{
 		return 32;
@@ -61,46 +63,6 @@ public interface TeleportPreTileConfig extends Config
 	}
 
 	@ConfigItem(
-		keyName = "showOnMinimap",
-		name = "Show on minimap",
-		description = "Also draw the destination's markers on the<br>"
-			+ "minimap, where they will be once you land.",
-		position = 4
-	)
-	default boolean showOnMinimap()
-	{
-		return true;
-	}
-
-	@ConfigItem(
-		keyName = "opacity",
-		name = "Opacity",
-		description = "How strongly the destination's tile markers are<br>"
-			+ "drawn, compared with normal tile markers.",
-		position = 5
-	)
-	@Range(min = 10, max = 100)
-	@Units(Units.PERCENT)
-	default int opacity()
-	{
-		return 100;
-	}
-
-	@ConfigItem(
-		keyName = "lineThickness",
-		name = "Line thickness",
-		description = "How thick the destination's marker outlines are<br>"
-			+ "drawn, in pixels. 0 uses the Tile Markers<br>plugin's border width.",
-		position = 6
-	)
-	@Range(min = 0, max = 10)
-	@Units(Units.PIXELS)
-	default int lineThickness()
-	{
-		return 1;
-	}
-
-	@ConfigItem(
 		keyName = "blurRandom",
 		name = "Blur random landings",
 		description = "For teleports that land on a random tile near the<br>"
@@ -108,7 +70,7 @@ public interface TeleportPreTileConfig extends Config
 			+ "around a sharp outline. They are placed as if<br>"
 			+ "you land in the middle of the area. Other<br>"
 			+ "teleports land exactly on their tile.",
-		position = 7
+		position = 4
 	)
 	default boolean blurRandom()
 	{
@@ -120,10 +82,10 @@ public interface TeleportPreTileConfig extends Config
 		name = "Blur distance",
 		description = "How far the blur of random landings fades out<br>"
 			+ "from each marker's outline, as a share of a<br>"
-			+ "tile's width. The outline itself stays sharp.",
-		position = 8
+			+ "tile's width. The outline itself stays sharp.<br>0: no blur.",
+		position = 5
 	)
-	@Range(min = 5, max = 100)
+	@Range(min = 0, max = 100)
 	@Units(Units.PERCENT)
 	default int blurDistance()
 	{
@@ -136,7 +98,7 @@ public interface TeleportPreTileConfig extends Config
 		description = "Don't show the markers for teleports that can<br>"
 			+ "land the number of tiles below or more from<br>"
 			+ "where they are drawn. Zones whose size isn't<br>known yet are still shown.",
-		position = 9
+		position = 6
 	)
 	default boolean hideUncertain()
 	{
@@ -147,10 +109,11 @@ public interface TeleportPreTileConfig extends Config
 		keyName = "hideOffBy",
 		name = "Hide when off by",
 		description = "With Hide uncertain landings on: hide the markers<br>"
-			+ "when the landing could be this many tiles or<br>more from where they are drawn.",
-		position = 10
+			+ "when the landing could be this many tiles or<br>more from where they are drawn. 0: hide every<br>"
+			+ "teleport that lands on a random tile.",
+		position = 7
 	)
-	@Range(min = 1, max = 20)
+	@Range(min = 0, max = 20)
 	@Units(" tiles")
 	default int hideOffBy()
 	{
@@ -166,23 +129,9 @@ public interface TeleportPreTileConfig extends Config
 			+ "goes), flash the destination's markers 3 times<br>"
 			+ "when you land: in the override colour, or each<br>"
 			+ "marker's own colour inverted.",
-		position = 11
+		position = 8
 	)
 	default boolean flashWhenLearned()
-	{
-		return true;
-	}
-
-	@ConfigItem(
-		keyName = "learnHeights",
-		name = "Learn ground height",
-		description = "The first time you land somewhere, remember how<br>"
-			+ "high the ground is under the marked tiles there.<br>"
-			+ "Later trips draw each marker at its real height,<br>"
-			+ "so hills and steps line up. Off: always flat.",
-		position = 12
-	)
-	default boolean learnHeights()
 	{
 		return true;
 	}
@@ -191,12 +140,12 @@ public interface TeleportPreTileConfig extends Config
 		keyName = FORGET_LEARNED,
 		name = "Forget learned data",
 		description = "Forget everything the plugin has learned on this<br>"
-			+ "account: your house's layout, instances, ground<br>"
-			+ "heights and items' last destinations. Asks first;<br>"
+			+ "account: your house's layout and objects,<br>"
+			+ "instances, ground heights and items' last<br>destinations. Asks first;<br>"
 			+ "it can't be undone, and the next trip to each<br>"
 			+ "place shows nothing (or flat markers) until it's<br>learned again.",
-		position = 13,
-		warning = "Forget everything Teleport Tile Markers has learned (your house's layout, instances, ground heights"
+		position = 9,
+		warning = "Forget everything Teleport Tile Markers has learned (your house's layout and objects, instances, ground heights"
 			+ " and items' last destinations)?\nThis can't be undone."
 	)
 	default boolean forgetLearned()
@@ -205,20 +154,76 @@ public interface TeleportPreTileConfig extends Config
 	}
 
 	@ConfigSection(
-		name = "Colours",
-		description = "Draw the destination's markers in your own colours<br>"
-			+ "instead of the Tile Markers ones. This only<br>"
+		name = "Tile markers",
+		description = "How the tiles you marked with the Tile Markers<br>"
+			+ "plugin are shown at the destination. This only<br>"
 			+ "changes how this plugin draws them; your tile<br>markers are never changed.",
-		position = 14
+		position = 10
 	)
-	String COLOURS = "colours";
+	String TILES = "tiles";
+
+	@ConfigItem(
+		keyName = SHOW_TILE_MARKERS,
+		name = "Show tile markers",
+		description = "Show the destination's tile markers (from the<br>"
+			+ "Tile Markers plugin) during a teleport.",
+		position = 14,
+		section = TILES
+	)
+	default boolean showTileMarkers()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+		keyName = "showOnMinimap",
+		name = "Show on minimap",
+		description = "Also draw the destination's tile markers on the<br>"
+			+ "minimap, where they will be once you land.",
+		position = 15,
+		section = TILES
+	)
+	default boolean showOnMinimap()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+		keyName = "opacity",
+		name = "Opacity",
+		description = "How strongly the destination's tile markers are<br>"
+			+ "drawn, compared with normal tile markers.<br>0: not drawn.",
+		position = 16,
+		section = TILES
+	)
+	@Range(min = 0, max = 100)
+	@Units(Units.PERCENT)
+	default int opacity()
+	{
+		return 100;
+	}
+
+	@ConfigItem(
+		keyName = "lineThickness",
+		name = "Line thickness",
+		description = "How thick the destination's marker outlines are<br>"
+			+ "drawn, in pixels. 0 uses the Tile Markers<br>plugin's border width.",
+		position = 17,
+		section = TILES
+	)
+	@Range(min = 0, max = 10)
+	@Units(Units.PIXELS)
+	default int lineThickness()
+	{
+		return 0;
+	}
 
 	@ConfigItem(
 		keyName = "overrideColour",
 		name = "Override marker colour",
 		description = "Draw every destination marker's outline and<br>label in the colour below.",
-		position = 15,
-		section = COLOURS
+		position = 18,
+		section = TILES
 	)
 	default boolean overrideColour()
 	{
@@ -230,8 +235,8 @@ public interface TeleportPreTileConfig extends Config
 		keyName = "markerColour",
 		name = "Marker colour",
 		description = "The outline and label colour used when Override<br>marker colour is on.",
-		position = 16,
-		section = COLOURS
+		position = 19,
+		section = TILES
 	)
 	default Color markerColour()
 	{
@@ -242,8 +247,8 @@ public interface TeleportPreTileConfig extends Config
 		keyName = "overrideFill",
 		name = "Override fill colour",
 		description = "Fill every destination marker with the colour<br>below.",
-		position = 17,
-		section = COLOURS
+		position = 20,
+		section = TILES
 	)
 	default boolean overrideFill()
 	{
@@ -255,8 +260,8 @@ public interface TeleportPreTileConfig extends Config
 		keyName = "fillColour",
 		name = "Fill colour",
 		description = "The fill colour used when Override fill colour is<br>on.",
-		position = 18,
-		section = COLOURS
+		position = 21,
+		section = TILES
 	)
 	default Color fillColour()
 	{
@@ -267,8 +272,8 @@ public interface TeleportPreTileConfig extends Config
 		keyName = "overrideText",
 		name = "Override text colour",
 		description = "Draw every destination marker's label in the<br>colour below.",
-		position = 19,
-		section = COLOURS
+		position = 22,
+		section = TILES
 	)
 	default boolean overrideText()
 	{
@@ -280,44 +285,23 @@ public interface TeleportPreTileConfig extends Config
 		keyName = "textColour",
 		name = "Text colour",
 		description = "The label colour used when Override text colour<br>is on.",
-		position = 20,
-		section = COLOURS
+		position = 23,
+		section = TILES
 	)
 	default Color textColour()
 	{
 		return Color.WHITE;
 	}
 
-	@ConfigSection(
-		name = "Override threshold",
-		description = "Only apply the colour overrides to some markers,<br>"
-			+ "chosen by their own outline opacity.",
-		position = 21
-	)
-	String THRESHOLD = "threshold";
-
-	@ConfigItem(
-		keyName = "overrideThreshold",
-		name = "Override threshold",
-		description = "Only apply the colour overrides to markers whose<br>"
-			+ "own outline opacity is above, below or exactly<br>"
-			+ "the threshold. With Override when set to Any,<br>the overrides apply to every marker.",
-		position = 22,
-		section = THRESHOLD
-	)
-	default boolean overrideThreshold()
-	{
-		return true;
-	}
-
 	@ConfigItem(
 		keyName = "overrideWhen",
 		name = "Override when",
-		description = "With Override threshold on: override markers<br>"
-			+ "whose outline opacity is above, below or exactly<br>"
-			+ "the threshold. Any overrides every marker and<br>ignores the threshold.",
-		position = 23,
-		section = THRESHOLD
+		description = "Which markers the colour overrides apply to:<br>"
+			+ "Any overrides every marker; the others only<br>"
+			+ "markers whose own outline opacity is above,<br>"
+			+ "below or exactly the threshold.",
+		position = 24,
+		section = TILES
 	)
 	default OverrideWhen overrideWhen()
 	{
@@ -329,11 +313,144 @@ public interface TeleportPreTileConfig extends Config
 		name = "Threshold",
 		description = "The outline opacity (alpha, 0-255 as in the<br>"
 			+ "colour pickers) that \"Override when\" compares<br>with.",
-		position = 24,
-		section = THRESHOLD
+		position = 25,
+		section = TILES
 	)
 	@Range(min = 0, max = 255)
 	default int threshold()
+	{
+		// about 10%
+		return 26;
+	}
+
+	@ConfigSection(
+		name = "Object markers",
+		description = "The objects you marked with the Object Markers<br>"
+			+ "plugin, shown at the destination in the style<br>"
+			+ "you chose for each (hull, outline, clickbox or<br>"
+			+ "tile). These settings are their own; your object<br>markers are never changed.",
+		position = 26
+	)
+	String OBJECTS = "objects";
+
+	@ConfigItem(
+		keyName = SHOW_OBJECT_MARKERS,
+		name = "Show object markers",
+		description = "Also show the destination's marked objects, in<br>"
+			+ "the style chosen for each in Object Markers,<br>"
+			+ "from the game's own map and model data.",
+		position = 27,
+		section = OBJECTS
+	)
+	default boolean showObjectMarkers()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+		keyName = "objectOpacity",
+		name = "Opacity",
+		description = "How strongly the destination's object markers<br>are drawn. 0: not drawn.",
+		position = 28,
+		section = OBJECTS
+	)
+	@Range(min = 0, max = 100)
+	@Units(Units.PERCENT)
+	default int objectOpacity()
+	{
+		return 100;
+	}
+
+	@ConfigItem(
+		keyName = "objectLineThickness",
+		name = "Line thickness",
+		description = "How thick the object markers' outlines are drawn,<br>"
+			+ "in pixels. 0 uses the Object Markers plugin's<br>border width.",
+		position = 29,
+		section = OBJECTS
+	)
+	@Range(min = 0, max = 10)
+	@Units(Units.PIXELS)
+	default int objectLineThickness()
+	{
+		return 0;
+	}
+
+	@ConfigItem(
+		keyName = "overrideObjectColour",
+		name = "Override outline colour",
+		description = "Draw every destination object marker's outline<br>in the colour below.",
+		position = 30,
+		section = OBJECTS
+	)
+	default boolean overrideObjectColour()
+	{
+		return true;
+	}
+
+	@Alpha
+	@ConfigItem(
+		keyName = "objectColour",
+		name = "Outline colour",
+		description = "The object markers' outline colour used when<br>Override outline colour is on.",
+		position = 31,
+		section = OBJECTS
+	)
+	default Color objectColour()
+	{
+		return new Color(0, 200, 255, 255);
+	}
+
+	@ConfigItem(
+		keyName = "overrideObjectFill",
+		name = "Override fill colour",
+		description = "Fill every destination object marker with the<br>colour below.",
+		position = 32,
+		section = OBJECTS
+	)
+	default boolean overrideObjectFill()
+	{
+		return true;
+	}
+
+	@Alpha
+	@ConfigItem(
+		keyName = "objectFillColour",
+		name = "Fill colour",
+		description = "The object markers' fill colour used when<br>Override fill colour is on.",
+		position = 33,
+		section = OBJECTS
+	)
+	default Color objectFillColour()
+	{
+		return new Color(0, 200, 255, 10);
+	}
+
+	@ConfigItem(
+		keyName = "objectOverrideWhen",
+		name = "Override when",
+		description = "Which objects the colour overrides apply to:<br>"
+			+ "Any overrides every object; the others only<br>"
+			+ "objects whose own outline opacity is above,<br>"
+			+ "below or exactly the threshold.",
+		position = 34,
+		section = OBJECTS
+	)
+	default OverrideWhen objectOverrideWhen()
+	{
+		return OverrideWhen.ANY;
+	}
+
+	@ConfigItem(
+		keyName = "objectThreshold",
+		name = "Threshold",
+		description = "The outline opacity (alpha, 0-255 as in the<br>"
+			+ "colour pickers) that the objects' \"Override<br>when\" compares with.",
+		position = 35,
+		section = OBJECTS
+	)
+	@Range(min = 0, max = 255)
+	default int objectThreshold()
 	{
 		// about 10%
 		return 26;

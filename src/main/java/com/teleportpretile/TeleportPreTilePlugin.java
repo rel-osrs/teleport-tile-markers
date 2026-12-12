@@ -5,15 +5,25 @@ import com.google.gson.JsonParseException;
 import com.google.inject.Provides;
 import com.teleportpretile.data.ClickedName;
 import com.teleportpretile.data.DialogKeys;
+import com.teleportpretile.cache.CacheGround;
+import com.teleportpretile.cache.Locs;
+import com.teleportpretile.cache.ObjectModelDef;
+import com.teleportpretile.cache.Terrain;
 import com.teleportpretile.data.FairyRings;
+import com.teleportpretile.data.Footprint;
 import com.teleportpretile.data.HouseLayout;
 import com.teleportpretile.data.LastDestination;
+import com.teleportpretile.data.ObjectStyle;
 import com.teleportpretile.data.Teleport;
 import com.teleportpretile.data.TeleportCatalog;
 import com.teleportpretile.data.TeleportTracker;
 import com.teleportpretile.data.TileHeights;
 import com.teleportpretile.data.Text;
 import com.teleportpretile.render.Blink;
+import com.teleportpretile.render.ObjectPlacement;
+import com.teleportpretile.render.ObjectShape;
+import com.teleportpretile.render.OverrideWhen;
+import java.awt.Color;
 import java.awt.event.KeyEvent;
 import java.io.IOException;
 import java.io.InputStream;
@@ -25,10 +35,19 @@ import lombok.Getter;
 import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
+import net.runelite.api.DecorativeObject;
+import net.runelite.api.GameObject;
+import net.runelite.api.GroundObject;
 import net.runelite.api.GameState;
+import net.runelite.api.Model;
+import net.runelite.api.ModelData;
 import net.runelite.api.ObjectComposition;
 import net.runelite.api.Perspective;
 import net.runelite.api.Player;
+import net.runelite.api.Scene;
+import net.runelite.api.Tile;
+import net.runelite.api.TileObject;
+import net.runelite.api.WallObject;
 import net.runelite.api.WorldView;
 import net.runelite.api.coords.LocalPoint;
 import net.runelite.api.coords.WorldPoint;
@@ -53,7 +72,7 @@ import net.runelite.client.ui.overlay.OverlayManager;
 @Slf4j
 @PluginDescriptor(
 	name = "Teleport Tile Markers",
-	description = "Shows the tile markers at a teleport's destination while you are still teleporting",
+	description = "Draws marked tiles and objects before you arrive",
 	tags = {"teleport", "tile", "marker", "ground", "destination", "pre"}
 )
 public class TeleportPreTilePlugin extends Plugin implements KeyListener
@@ -67,18 +86,50 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 	/**
 	 * The teleport in progress and the destination markers to draw for it, placed around (centerX, centerY), the tile
 	 * the player will land on. For the house or another instance these are scene tiles of it as last seen, not
-	 * world tiles. {@code heights}: the ground's height at the markers, learned on an earlier trip; null to draw them
-	 * flat.
+	 * world tiles. {@code objects}: the marked objects there, in the same tiles. {@code heights}: the ground's height at
+	 * the markers, from the game's cache (or learned on an earlier trip where the cache can't be read); null to draw
+	 * them flat. {@code complete}: false when some of the game's data wasn't available yet, so the preview is built
+	 * again on the next tick ({@code attempt} counts the tries).
 	 */
 	@Value
 	static class Ghost
 	{
 		TeleportTracker tracker;
 		List<GroundMarkerReader.Marker> markers;
+		List<ObjectPreview> objects;
 		int centerX;
 		int centerY;
 		TileHeights heights;
+		boolean complete;
+		int attempt;
 	}
+
+	/**
+	 * A marked object to draw for a trip: the tiles it stands on, its own colours from the Object Markers plugin (null:
+	 * that plugin's defaults), the {@link ObjectStyle} flags to draw it with, and its model placed from the game's
+	 * cache (null when it isn't known: then every style is drawn as its tiles).
+	 */
+	@Value
+	static class ObjectPreview
+	{
+		Footprint footprint;
+		Color borderColor;
+		Color fillColor;
+		int styles;
+		ObjectShape shape;
+	}
+
+	/**
+	 * Most model vertices one preview holds, all its objects together (about 36 bytes each with their triangles, so
+	 * under 2 MB); objects past it are drawn as their tiles. An object averages a few hundred vertices; the biggest in
+	 * the game has about 5,500.
+	 */
+	static final int MAX_PREVIEW_VERTICES = 50_000;
+	/** Vertices in the preview being built (client thread only). */
+	private int previewVertices;
+
+	/** Ticks the preview is built again while some of the game's data isn't available yet. */
+	private static final int MAX_ATTEMPTS = 10;
 
 
 	/**
@@ -128,6 +179,10 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 	@Inject
 	private GroundMarkerReader groundMarkers;
 	@Inject
+	private ObjectMarkerReader objectMarkers;
+	@Inject
+	private MapCache mapCache;
+	@Inject
 	private Gson gson;
 
 
@@ -160,6 +215,7 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 	@Override
 	protected void startUp() throws IOException
 	{
+		forgetRetiredSettings();
 		if (catalog == null)
 		{
 			try (InputStream in = TeleportPreTilePlugin.class.getResourceAsStream("teleports.tsv"))
@@ -188,6 +244,8 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 		settling = null;
 		clearOpened();
 		groundMarkers.invalidate();
+		objectMarkers.invalidate();
+		mapCache.clear();
 	}
 
 	@Subscribe
@@ -510,6 +568,11 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 		{
 			ghost = null;
 		}
+		else if (!g.isComplete() && g.getAttempt() < MAX_ATTEMPTS)
+		{
+			// some of the game's data wasn't in memory yet; the client loads it on asking
+			ghost = ghostFor(g.getTracker(), g.getAttempt() + 1);
+		}
 	}
 
 	/** A trip's arrival waiting for the player to stay put before the instance and arrival tile are remembered. */
@@ -580,7 +643,9 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 		{
 			learnHeights(st.teleport, wv);
 		}
-		if (rememberInstance(st.key, st.entry, st.forgetIfNot))
+		boolean saved = rememberInstance(st.key, st.entry, st.forgetIfNot);
+		learnInstanceObjects(st.key, st.entry);
+		if (saved)
 		{
 			HouseLayout layout = loadLayout(st.key);
 			int[] arrivedAt = layout == null ? null : layout.entry(st.entry);
@@ -612,8 +677,16 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 			groundMarkers.invalidate();
 			refreshMarkers();
 		}
+		else if (ObjectMarkerReader.GROUP.equals(e.getGroup()))
+		{
+			// a marked object, or Object Markers' default styles
+			objectMarkers.invalidate();
+			refreshMarkers();
+		}
 		else if (TeleportPreTileConfig.GROUP.equals(e.getGroup())
-			&& ("drawDistance".equals(e.getKey()) || "learnHeights".equals(e.getKey())))
+			&& ("drawDistance".equals(e.getKey())
+			|| TeleportPreTileConfig.SHOW_TILE_MARKERS.equals(e.getKey())
+			|| TeleportPreTileConfig.SHOW_OBJECT_MARKERS.equals(e.getKey())))
 		{
 			refreshMarkers();
 		}
@@ -690,9 +763,15 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 		log.debug("teleport {} to {},{},{}", t.getName(), t.getX(), t.getY(), t.getPlane());
 	}
 
-	/** The markers to draw for this trip and the tile they are placed around. */
 	private Ghost ghostFor(TeleportTracker tracker)
 	{
+		return ghostFor(tracker, 1);
+	}
+
+	/** The markers to draw for this trip and the tile they are placed around. Call on the client thread. */
+	private Ghost ghostFor(TeleportTracker tracker, int attempt)
+	{
+		previewVertices = 0;
 		Teleport t = tracker.getTeleport();
 		if (!t.isHouse())
 		{
@@ -701,11 +780,15 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 			int[] at = instance == null ? null : instance.entry(INSTANCE_ENTRY);
 			if (at != null)
 			{
+				int missesBefore = mapCache.getMisses();
 				List<GroundMarkerReader.Marker> markers = houseMarkers(instance, at);
-				log.debug("instance: {} markers around scene tile {},{} plane {}", markers.size(), at[0], at[1], at[2]);
-				return new Ghost(tracker, markers, at[0], at[1], null);
+				List<ObjectPreview> objects = houseObjects(instance, at);
+				log.debug("instance: {} markers and {} objects around scene tile {},{} plane {}", markers.size(),
+					objects.size(), at[0], at[1], at[2]);
+				return new Ghost(tracker, markers, objects, at[0], at[1], null, mapCache.getMisses() == missesBefore,
+					attempt);
 			}
-			return new Ghost(tracker, markersFor(t), t.getX(), t.getY(), loadHeights(t));
+			return worldGhost(tracker, attempt);
 		}
 		// the house: the markers of the house as last seen, around the tile the player arrived on then. The first
 		// trip shows nothing (tracked all the same, so the layout is learned when the player lands)
@@ -714,12 +797,55 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 		if (at == null)
 		{
 			log.debug("house ({}): layout not seen yet, learning it on arrival", t.getHouseEntry());
-			return new Ghost(tracker, Collections.emptyList(), 0, 0, null);
+			return new Ghost(tracker, Collections.emptyList(), Collections.emptyList(), 0, 0, null, true, attempt);
 		}
+		int missesBefore = mapCache.getMisses();
 		List<GroundMarkerReader.Marker> markers = houseMarkers(house, at);
-		log.debug("house ({}): {} markers around scene tile {},{} plane {}", t.getHouseEntry(), markers.size(), at[0],
-			at[1], at[2]);
-		return new Ghost(tracker, markers, at[0], at[1], null);
+		List<ObjectPreview> objects = houseObjects(house, at);
+		log.debug("house ({}): {} markers and {} objects around scene tile {},{} plane {}", t.getHouseEntry(),
+			markers.size(), objects.size(), at[0], at[1], at[2]);
+		return new Ghost(tracker, markers, objects, at[0], at[1], null, mapCache.getMisses() == missesBefore,
+			attempt);
+	}
+
+	/**
+	 * A teleport to the main map: the markers around its landing tile, with the ground's heights and the marked
+	 * objects' models from the game's cache. Where the cache's ground can't be read, heights learned on an earlier trip
+	 * are used.
+	 */
+	private Ghost worldGhost(TeleportTracker tracker, int attempt)
+	{
+		Teleport t = tracker.getTeleport();
+		int missesBefore = mapCache.getMisses();
+		CacheGround ground = new CacheGround(mapCache::terrain);
+		int plane = t.getPlane();
+		Integer middle = TileHeights.middle(t.getX(), t.getY(), (x, y, c) -> ground.corner(x, y, plane, c));
+		List<GroundMarkerReader.Marker> markers = markersFor(t);
+		List<ObjectPreview> objects = objectsFor(t, ground, middle);
+		TileHeights heights;
+		if (middle != null)
+		{
+			List<int[]> tiles = new ArrayList<>();
+			for (GroundMarkerReader.Marker m : markers)
+			{
+				tiles.add(new int[]{m.getX(), m.getY()});
+			}
+			for (ObjectPreview o : objects)
+			{
+				Collections.addAll(tiles, o.getFootprint().tiles());
+			}
+			heights = TileHeights.learn(t.getX(), t.getY(), tiles.toArray(new int[0][]),
+				(x, y, c) -> ground.corner(x, y, plane, c));
+		}
+		else
+		{
+			heights = loadHeights(t);
+		}
+		boolean complete = mapCache.getMisses() == missesBefore;
+		log.debug("{}: {} markers, {} objects, heights from {}{}", t.getName(), markers.size(), objects.size(),
+			middle != null ? "the cache" : heights != null ? "an earlier trip" : "nowhere (flat)",
+			complete ? "" : " (some data not in memory yet, try " + attempt + ")");
+		return new Ghost(tracker, markers, objects, t.getX(), t.getY(), heights, complete, attempt);
 	}
 
 	/**
@@ -728,6 +854,10 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 	 */
 	private List<GroundMarkerReader.Marker> houseMarkers(HouseLayout house, int[] at)
 	{
+		if (!config.showTileMarkers())
+		{
+			return Collections.emptyList();
+		}
 		int range = config.drawDistance();
 		List<GroundMarkerReader.Marker> out = new ArrayList<>();
 		for (HouseLayout.Placement p : house.placements(at[2]))
@@ -746,6 +876,488 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 			}
 		}
 		return out;
+	}
+
+	/**
+	 * The player's marked objects in the house (or another instance), in scene tiles of it as last seen: Object Markers
+	 * saves them at their room template's tile, as Tile Markers does. An object seen on an earlier visit is drawn with
+	 * its model, placed as it was then; one not seen yet as the tiles it stands on. Call on the client thread.
+	 */
+	private List<ObjectPreview> houseObjects(HouseLayout house, int[] at)
+	{
+		if (!config.showObjectMarkers())
+		{
+			return Collections.emptyList();
+		}
+		int range = config.drawDistance();
+		List<ObjectPreview> out = new ArrayList<>();
+		for (HouseLayout.Placement p : house.placements(at[2]))
+		{
+			for (ObjectMarkerReader.Marker m : objectMarkers.around(p.templateX + 3, p.templateY + 3, p.templatePlane, 4))
+			{
+				if (!p.holds(m.getX(), m.getY(), m.getPlane()))
+				{
+					continue;
+				}
+				int[] scene = p.toScene(m.getX(), m.getY());
+				if (Math.abs(scene[0] - at[0]) <= range && Math.abs(scene[1] - at[1]) <= range)
+				{
+					ObjectComposition def = client.getObjectDefinition(m.getObjectId());
+					// looked for on an earlier visit and not there: Object Markers doesn't draw it either
+					if (shownAsMarked(def, m) && !house.isMissing(m.getObjectId(), scene[0], scene[1], at[2]))
+					{
+						out.add(houseObject(house, at, m, def, scene[0], scene[1]));
+					}
+				}
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * One marked object in an instance, its middle on this scene tile: its model as the player saw it there on an
+	 * earlier visit (an instance's objects aren't in the game's map data), or its tiles from its size alone when it
+	 * wasn't seen yet.
+	 */
+	private ObjectPreview houseObject(HouseLayout house, int[] at, ObjectMarkerReader.Marker m, ObjectComposition def,
+		int sceneX, int sceneY)
+	{
+		int styles = styles(m);
+		int[] seen = house.object(m.getObjectId(), sceneX, sceneY, at[2]);
+		ObjectModelDef baseDef = seen == null ? null : mapCache.object(m.getObjectId());
+		if (baseDef == null)
+		{
+			Footprint f = Footprint.of(sceneX, sceneY, def.getSizeX(), def.getSizeY());
+			return new ObjectPreview(f, m.getBorderColor(), m.getFillColor(), styles, null);
+		}
+		int x = seen[4];
+		int y = seen[5];
+		int type = seen[6];
+		int orientation = seen[7];
+		double base = seen[8];
+		Footprint f = ObjectPlacement.footprint(baseDef, type, orientation, x, y);
+		ObjectShape shape = null;
+		if ((styles & ~ObjectStyle.TILE) != 0)
+		{
+			// an instance's ground is drawn flat: the height it stood at, relative to the arrival tile's
+			int middle = at.length > 3 ? at[3] : seen[8];
+			shape = model(shownId(m, def), type, orientation, x, y, new ObjectShape(at[0], at[1], middle), base,
+				(ux, uy) -> base);
+		}
+		return new ObjectPreview(f, m.getBorderColor(), m.getFillColor(), styles, shape);
+	}
+
+	/** The id of the object as the player sees it now (a multiloc's current form). */
+	private static int shownId(ObjectMarkerReader.Marker m, ObjectComposition def)
+	{
+		ObjectComposition shown = def.getImpostorIds() != null ? def.getImpostor() : def;
+		return shown == null ? m.getObjectId() : shown.getId();
+	}
+
+	/**
+	 * The player's marked objects around this teleport's landing spot, each found among the objects the game's map
+	 * places there (for which way it faces) with its model. Call on the client thread.
+	 *
+	 * @param middle the landing tile's middle height from the cache; null when the cache's ground isn't available
+	 */
+	private List<ObjectPreview> objectsFor(Teleport t, CacheGround ground, Integer middle)
+	{
+		if (!config.showObjectMarkers())
+		{
+			return Collections.emptyList();
+		}
+		List<ObjectPreview> out = new ArrayList<>();
+		for (ObjectMarkerReader.Marker m : objectMarkers.around(t.getX(), t.getY(), t.getPlane(), config.drawDistance()))
+		{
+			ObjectComposition def = client.getObjectDefinition(m.getObjectId());
+			if (!shownAsMarked(def, m))
+			{
+				continue;
+			}
+			out.addAll(placed(m, def, t, ground, middle));
+		}
+		return out;
+	}
+
+	/**
+	 * Whether Object Markers draws this marked object as it is now: an object that changes with the player's progress
+	 * (a multiloc) is drawn only while it has the name it had when it was marked.
+	 */
+	private static boolean shownAsMarked(ObjectComposition def, ObjectMarkerReader.Marker m)
+	{
+		if (def == null)
+		{
+			return false;
+		}
+		if (def.getImpostorIds() == null)
+		{
+			return true;
+		}
+		ObjectComposition shown = def.getImpostor();
+		String name = shown == null ? null : shown.getName();
+		return name != null && !name.isEmpty() && !"null".equals(name) && name.equals(m.getName());
+	}
+
+	/** The styles to draw an object with: its own, or the Object Markers settings. */
+	private int styles(ObjectMarkerReader.Marker m)
+	{
+		int defaults = (objectIndicatorSetting("highlightHull", true) ? ObjectStyle.HULL : 0)
+			| (objectIndicatorSetting("highlightOutline", false) ? ObjectStyle.OUTLINE : 0)
+			| (objectIndicatorSetting("highlightClickbox", false) ? ObjectStyle.CLICKBOX : 0)
+			| (objectIndicatorSetting("highlightTile", false) ? ObjectStyle.TILE : 0);
+		return ObjectStyle.shown(m.getStyles(), defaults);
+	}
+
+	private boolean objectIndicatorSetting(String key, boolean otherwise)
+	{
+		Boolean v = configManager.getConfiguration(ObjectMarkerReader.GROUP, key, Boolean.class);
+		return v != null ? v : otherwise;
+	}
+
+	/**
+	 * The marked object as the game's map places it: found among the objects of its region by its id and the tile
+	 * Object Markers saved (the tile under its middle), with its model placed. When it isn't found there (an object the
+	 * game spawns later, or map data not available), it is drawn as its tiles from its size alone.
+	 */
+	private List<ObjectPreview> placed(ObjectMarkerReader.Marker m, ObjectComposition def, Teleport t,
+		CacheGround ground, Integer middle)
+	{
+		int styles = styles(m);
+		ObjectModelDef baseDef = mapCache.object(m.getObjectId());
+		List<ObjectPreview> out = new ArrayList<>();
+		if (baseDef != null)
+		{
+			for (int[] loc : locsAt(m, baseDef))
+			{
+				int x = loc[0];
+				int y = loc[1];
+				int type = loc[2];
+				int orientation = loc[3];
+				Footprint f = ObjectPlacement.footprint(baseDef, type, orientation, x, y);
+				ObjectShape shape = null;
+				if (middle != null && (styles & ~ObjectStyle.TILE) != 0)
+				{
+					shape = shape(shownId(m, def), type, orientation, x, y, f, m.getPlane(), t, ground, middle);
+				}
+				out.add(new ObjectPreview(f, m.getBorderColor(), m.getFillColor(), styles, shape));
+			}
+		}
+		if (out.isEmpty())
+		{
+			out.add(new ObjectPreview(Footprint.of(m.getX(), m.getY(), def.getSizeX(), def.getSizeY()),
+				m.getBorderColor(), m.getFillColor(), styles, null));
+		}
+		return out;
+	}
+
+	/**
+	 * The map's placements of this marked object: {world x, world y, type, orientation} of each object with its id
+	 * whose middle tile is the saved tile, on the saved plane (bridges counted, as the player saw them).
+	 */
+	private List<int[]> locsAt(ObjectMarkerReader.Marker m, ObjectModelDef baseDef)
+	{
+		List<int[]> out = new ArrayList<>();
+		// the object's south-west tile is at most its size west and south of its middle
+		int reach = Math.max(baseDef.getSizeX(), baseDef.getSizeY());
+		for (int rx = (m.getX() - reach) >> 6; rx <= m.getX() >> 6; rx++)
+		{
+			for (int ry = (m.getY() - reach) >> 6; ry <= m.getY() >> 6; ry++)
+			{
+				int regionId = rx << 8 | ry;
+				Locs locs = mapCache.locs(regionId);
+				Terrain terrain = mapCache.terrain(regionId);
+				if (locs == null)
+				{
+					continue;
+				}
+				for (int i = 0; i < locs.size(); i++)
+				{
+					if (locs.id(i) != m.getObjectId())
+					{
+						continue;
+					}
+					Locs.Loc l = locs.get(i);
+					int plane = l.getPlane();
+					if (plane > 0 && terrain != null && (terrain.settings(1, l.getX(), l.getY()) & Terrain.BRIDGE) != 0)
+					{
+						plane--;
+					}
+					int x = (rx << 6) + l.getX();
+					int y = (ry << 6) + l.getY();
+					Footprint f = ObjectPlacement.footprint(baseDef, l.getType(), l.getOrientation(), x, y);
+					if (plane == m.getPlane() && x + f.getWidth() / 2 == m.getX() && y + f.getHeight() / 2 == m.getY())
+					{
+						out.add(new int[]{x, y, l.getType(), l.getOrientation()});
+					}
+				}
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * The object's models from the game's cache, placed as the map places it, relative to the landing tile; null when
+	 * its definition can't be read or it has no model for its type.
+	 */
+	private ObjectShape shape(int shownId, int type, int orientation, int x, int y, Footprint f, int plane, Teleport t,
+		CacheGround ground, int middle)
+	{
+		// it stands at the mean height of its footprint's corners, just inside them
+		Double sw = ground.at(x * 128 + 1, y * 128 + 1, plane);
+		Double se = ground.at((x + f.getWidth()) * 128 - 1, y * 128 + 1, plane);
+		Double ne = ground.at((x + f.getWidth()) * 128 - 1, (y + f.getHeight()) * 128 - 1, plane);
+		Double nw = ground.at(x * 128 + 1, (y + f.getHeight()) * 128 - 1, plane);
+		if (sw == null || se == null || ne == null || nw == null)
+		{
+			return null;
+		}
+		double base = (sw + se + ne + nw) / 4;
+		ObjectShape.Ground under = (ux, uy) ->
+		{
+			Double h = ground.at(ux, uy, plane);
+			return h != null ? h : base;
+		};
+		return model(shownId, type, orientation, x, y, new ObjectShape(t.getX(), t.getY(), middle), base, under);
+	}
+
+	/**
+	 * Adds the object's models from the game's cache to {@code shape}, standing at {@code base} (or on {@code under},
+	 * for models that follow the ground); null when its definition can't be read or it has no model for its type.
+	 */
+	private ObjectShape model(int shownId, int type, int orientation, int x, int y, ObjectShape shape, double base,
+		ObjectShape.Ground under)
+	{
+		ObjectModelDef d = mapCache.object(shownId);
+		if (d == null)
+		{
+			return null;
+		}
+		for (ObjectPlacement.Piece piece : ObjectPlacement.pieces(d, type, orientation, x, y))
+		{
+			ModelData data = client.loadModelData(piece.getModelId());
+			if (data == null)
+			{
+				mapCache.miss();
+				continue;
+			}
+			Model model = data.light();
+			if (model == null)
+			{
+				continue;
+			}
+			int[] colours3 = model.getFaceColors3();
+			boolean[] hidden = new boolean[model.getFaceCount()];
+			for (int i = 0; colours3 != null && i < hidden.length && i < colours3.length; i++)
+			{
+				hidden[i] = colours3[i] == -2;
+			}
+			if (previewVertices + model.getVerticesCount() > MAX_PREVIEW_VERTICES)
+			{
+				log.debug("object {}: over the preview's {} vertices; drawn as its tiles", shownId,
+					MAX_PREVIEW_VERTICES);
+				return null;
+			}
+			previewVertices += model.getVerticesCount();
+			shape.add(model.getVerticesX(), model.getVerticesY(), model.getVerticesZ(), model.getVerticesCount(),
+				model.getFaceIndices1(), model.getFaceIndices2(), model.getFaceIndices3(), model.getFaceCount(), hidden,
+				d, piece, base, under);
+		}
+		return shape.isEmpty() ? null : shape.trim();
+	}
+
+	/**
+	 * Just arrived in an instance (the house, or any other a teleport goes to) and stayed put: remember where each of
+	 * the player's marked objects in sight stands there and which way it faces, so the next trip can draw its model
+	 * (an instance's objects aren't in the game's map data). Done on every visit, so moved or rebuilt furniture is
+	 * learned again. Call on the client thread, after {@link #rememberInstance}.
+	 */
+	private void learnInstanceObjects(String key, String entry)
+	{
+		WorldView wv = client.getTopLevelWorldView();
+		HouseLayout layout = loadLayout(key);
+		int[] at = layout == null ? null : layout.entry(entry);
+		if (!config.showObjectMarkers() || wv == null || !wv.isInstance() || at == null || wv.getPlane() != at[2])
+		{
+			return;
+		}
+		int plane = at[2];
+		int range = config.drawDistance();
+		List<int[]> marked = new ArrayList<>();
+		List<int[]> checked = new ArrayList<>();
+		List<int[]> found = new ArrayList<>();
+		for (HouseLayout.Placement p : layout.placements(plane))
+		{
+			for (ObjectMarkerReader.Marker m : objectMarkers.around(p.templateX + 3, p.templateY + 3, p.templatePlane, 4))
+			{
+				if (!p.holds(m.getX(), m.getY(), m.getPlane()))
+				{
+					continue;
+				}
+				int[] scene = p.toScene(m.getX(), m.getY());
+				marked.add(new int[]{m.getObjectId(), scene[0], scene[1]});
+				if (Math.abs(scene[0] - at[0]) > range || Math.abs(scene[1] - at[1]) > range)
+				{
+					continue;
+				}
+				checked.add(new int[]{m.getObjectId(), scene[0], scene[1], plane});
+				int[] seen = inScene(wv, m.getObjectId(), scene[0], scene[1], plane);
+				if (seen != null)
+				{
+					found.add(seen);
+				}
+			}
+		}
+		// sawObjects first: both must run
+		boolean changed = layout.sawObjects(checked, found);
+		changed |= layout.forgetUnmarked(plane, marked);
+		if (changed)
+		{
+			configManager.setRSProfileConfiguration(TeleportPreTileConfig.GROUP, key, gson.toJson(layout));
+			log.debug("{} ({}): {} of {} marked objects in sight seen and saved (the rest aren't there)", key, entry,
+				found.size(), checked.size());
+		}
+	}
+
+	/** How far west or south of its middle an object's south-west tile can be (the biggest objects are 5 or so). */
+	private static final int OBJECT_REACH = 6;
+
+	/**
+	 * The object with this id in the loaded scene whose middle is on this scene tile, as {@link HouseLayout}'s object
+	 * numbers; null when it isn't there.
+	 */
+	private static int[] inScene(WorldView wv, int id, int middleX, int middleY, int plane)
+	{
+		Scene scene = wv.getScene();
+		Tile[][][] tiles = scene == null ? null : scene.getTiles();
+		int[][][] heights = wv.getTileHeights();
+		if (tiles == null || heights == null || plane >= tiles.length)
+		{
+			return null;
+		}
+		for (int x = Math.max(0, middleX - OBJECT_REACH); x <= middleX && x < tiles[plane].length; x++)
+		{
+			for (int y = Math.max(0, middleY - OBJECT_REACH); y <= middleY && y < tiles[plane][x].length; y++)
+			{
+				Tile tile = tiles[plane][x][y];
+				if (tile == null)
+				{
+					continue;
+				}
+				TileObject match = null;
+				int width = 1;
+				int length = 1;
+				for (GameObject go : tile.getGameObjects())
+				{
+					if (go == null || go.getId() != id || go.getSceneMinLocation() == null
+						|| go.getSceneMinLocation().getX() != x || go.getSceneMinLocation().getY() != y)
+					{
+						continue;
+					}
+					int w = go.getSceneMaxLocation().getX() - x + 1;
+					int l = go.getSceneMaxLocation().getY() - y + 1;
+					if (x + w / 2 == middleX && y + l / 2 == middleY)
+					{
+						match = go;
+						width = w;
+						length = l;
+						break;
+					}
+				}
+				if (match == null && x == middleX && y == middleY)
+				{
+					match = sameId(tile.getWallObject(), id);
+					if (match == null)
+					{
+						match = sameId(tile.getDecorativeObject(), id);
+					}
+					if (match == null)
+					{
+						match = sameId(tile.getGroundObject(), id);
+					}
+				}
+				if (match == null)
+				{
+					continue;
+				}
+				int bits = config(match);
+				int[][] h = heights[plane];
+				if (x + width >= h.length || y + length >= h[0].length)
+				{
+					return null;
+				}
+				int base = Math.round((h[x][y] + h[x + width][y] + h[x + width][y + length] + h[x][y + length]) / 4f);
+				return new int[]{id, middleX, middleY, plane, x, y, bits & 31, bits >>> 6 & 3, base};
+			}
+		}
+		return null;
+	}
+
+	private static TileObject sameId(TileObject o, int id)
+	{
+		return o != null && o.getId() == id ? o : null;
+	}
+
+	/** The object's type and orientation bits, as the client keeps them. */
+	private static int config(TileObject o)
+	{
+		if (o instanceof GameObject)
+		{
+			return ((GameObject) o).getConfig();
+		}
+		if (o instanceof WallObject)
+		{
+			return ((WallObject) o).getConfig();
+		}
+		if (o instanceof DecorativeObject)
+		{
+			return ((DecorativeObject) o).getConfig();
+		}
+		return ((GroundObject) o).getConfig();
+	}
+
+	/** The loaded scene's ground heights at tile corners, in TileHeights' corner order (scene tiles). */
+	private static TileHeights.Ground sceneCorners(WorldView wv, int plane)
+	{
+		return (x, y, corner) ->
+		{
+			int[][][] h = wv.getTileHeights();
+			int cx = x + (corner == 1 || corner == 2 ? 1 : 0);
+			int cy = y + (corner >= 2 ? 1 : 0);
+			if (h == null || plane >= h.length || cx < 0 || cy < 0 || cx >= h[plane].length || cy >= h[plane][cx].length)
+			{
+				return null;
+			}
+			return h[plane][cx][cy];
+		};
+	}
+
+	/**
+	 * Settings earlier versions had, whose saved values would otherwise stay in the player's profile for good. Add a
+	 * setting's key here when it is removed.
+	 */
+	static final String[] RETIRED_SETTINGS = {
+		"learnHeights", "logTransports", "pathColour", "pathTiles", "useShortestPath", "useTeleports", "useTransports",
+		"overrideThreshold", "objectOverrideThreshold",
+	};
+
+	private void forgetRetiredSettings()
+	{
+		// Override threshold switched off meant "override every marker": Override when's Any does that now
+		for (String[] pair : new String[][]{{"overrideThreshold", "overrideWhen"},
+			{"objectOverrideThreshold", "objectOverrideWhen"}})
+		{
+			if ("false".equals(configManager.getConfiguration(TeleportPreTileConfig.GROUP, pair[0])))
+			{
+				configManager.setConfiguration(TeleportPreTileConfig.GROUP, pair[1], OverrideWhen.ANY);
+			}
+		}
+		for (String key : RETIRED_SETTINGS)
+		{
+			if (configManager.getConfiguration(TeleportPreTileConfig.GROUP, key) != null)
+			{
+				configManager.unsetConfiguration(TeleportPreTileConfig.GROUP, key);
+			}
+		}
 	}
 
 	private HouseLayout loadLayout(String key)
@@ -798,20 +1410,26 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 		}
 		LocalPoint at = player.getLocalLocation();
 		int[] before = house.entry(entry);
-		int[] now = {at.getSceneX(), at.getSceneY(), wv.getPlane()};
+		Integer middle = TileHeights.middle(at.getSceneX(), at.getSceneY(), sceneCorners(wv, wv.getPlane()));
+		int[] now = {at.getSceneX(), at.getSceneY(), wv.getPlane(), middle == null ? 0 : middle};
 		if (java.util.Arrays.equals(before, now))
 		{
 			return false;
 		}
-		house.arrived(entry, now[0], now[1], now[2]);
+		house.arrived(entry, now[0], now[1], now[2], now[3]);
 		configManager.setRSProfileConfiguration(TeleportPreTileConfig.GROUP, key, gson.toJson(house));
 		log.debug("{} ({}): layout saved, {} room chunks on plane {}, arrived at scene tile {},{}", key, entry,
 			house.placements(wv.getPlane()).size(), wv.getPlane(), at.getSceneX(), at.getSceneY());
 		return true;
 	}
 
+	/** The destination's tile markers to show for this teleport (none when Show tile markers is off). */
 	private List<GroundMarkerReader.Marker> markersFor(Teleport t)
 	{
+		if (!config.showTileMarkers())
+		{
+			return Collections.emptyList();
+		}
 		return groundMarkers.around(t.getX(), t.getY(), t.getPlane(), config.drawDistance());
 	}
 
@@ -823,21 +1441,18 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 	/** The ground's heights at this teleport's landing spot from an earlier trip, or null (draw flat). */
 	private TileHeights loadHeights(Teleport t)
 	{
-		if (!config.learnHeights())
-		{
-			return null;
-		}
 		return TileHeights.decode(configManager.getRSProfileConfiguration(TeleportPreTileConfig.GROUP, heightsKey(t)));
 	}
 
 	/**
 	 * Just landed from this teleport on the main map and stayed put: remember the ground's height under the marked
 	 * tiles around its landing spot, for the next trip. Done on every trip, so markers added since are learned too.
+	 * Only a fallback: where the game's cache has the place's ground (nearly always), nothing is learned.
 	 */
 	private void learnHeights(Teleport t, WorldView wv)
 	{
 		Player player = client.getLocalPlayer();
-		if (!config.learnHeights() || player == null)
+		if (player == null)
 		{
 			return;
 		}
@@ -847,13 +1462,27 @@ public class TeleportPreTilePlugin extends Plugin implements KeyListener
 		{
 			return;
 		}
-		List<GroundMarkerReader.Marker> markers = markersFor(t);
-		int[][] marked = new int[markers.size()][];
-		for (int i = 0; i < marked.length; i++)
-		{
-			marked[i] = new int[]{markers.get(i).getX(), markers.get(i).getY()};
-		}
 		int plane = t.getPlane();
+		CacheGround cached = new CacheGround(mapCache::terrain);
+		if (TileHeights.middle(t.getX(), t.getY(), (x, y, c) -> cached.corner(x, y, plane, c)) != null)
+		{
+			// the game's cache has this place's ground: nothing to learn
+			return;
+		}
+		// every marked tile, shown or not, so switching Show tile markers back on finds their heights
+		List<GroundMarkerReader.Marker> markers = groundMarkers.around(t.getX(), t.getY(), t.getPlane(),
+			config.drawDistance());
+		List<int[]> tiles = new ArrayList<>();
+		for (GroundMarkerReader.Marker m : markers)
+		{
+			tiles.add(new int[]{m.getX(), m.getY()});
+		}
+		// the tiles under marked objects too, so their outlines sit on the ground as well
+		for (ObjectPreview o : objectsFor(t, cached, null))
+		{
+			Collections.addAll(tiles, o.getFootprint().tiles());
+		}
+		int[][] marked = tiles.toArray(new int[0][]);
 		TileHeights heights = TileHeights.learn(t.getX(), t.getY(), marked, (x, y, corner) ->
 		{
 			LocalPoint lp = LocalPoint.fromWorld(wv, x, y);
