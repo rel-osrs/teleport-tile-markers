@@ -1,85 +1,46 @@
-# Posts each new issue to a Discord forum channel as its own forum post.
-# Actions tab -> Issue to Discord -> Run workflow posts an existing issue by number.
+# Posts each new issue to a Discord forum channel as its own forum post, and each reply into that post.
+# Which post belongs to which issue is kept in threads.json on the discord-threads branch.
+# Actions tab -> Issue to Discord -> Run workflow posts an existing issue (and its replies) by number, or links
+# an issue to a forum post that already exists (give the post's ID) and posts its replies there.
 # Not part of the plugin: the Plugin Hub builds only the Gradle project.
 #
 # Setup (repository Settings -> Secrets and variables -> Actions):
 #   Secret   DISCORD_WEBHOOK_URL    the forum channel's webhook URL (required)
-#   Variable DISCORD_FORUM_TAG_ID   a forum tag id to put on each post (optional)
+#   Variable DISCORD_FORUM_TAG_ID   a forum tag id to put on each new post (optional)
 name: Issue to Discord
 
 on:
   issues:
     types: [opened]
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       issue:
         description: Issue number to post
         required: true
         type: number
+      thread:
+        description: "Optional: ID of an existing Discord post to link it to (its replies go there)"
+        required: false
+        type: string
 
 permissions:
+  contents: write # threads.json on the discord-threads branch
   issues: read
 
 jobs:
   post:
+    if: github.event_name != 'issue_comment' || !github.event.issue.pull_request
     runs-on: ubuntu-latest
     steps:
-      - name: Post the issue to the Discord forum
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Post to the Discord forum
         env:
           WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
           TAG_ID: ${{ vars.DISCORD_FORUM_TAG_ID }}
-          NUMBER: ${{ github.event.issue.number || inputs.issue }}
-          TITLE: ${{ github.event.issue.title }}
-          BODY: ${{ github.event.issue.body }}
-          LINK: ${{ github.event.issue.html_url }}
-          AUTHOR: ${{ github.event.issue.user.login }}
-          REPO: ${{ github.repository }}
           TOKEN: ${{ github.token }}
-        shell: python3 {0}
-        run: |
-          import json, os, sys, urllib.request
-
-          webhook = os.environ.get("WEBHOOK", "")
-          if not webhook:
-              print("DISCORD_WEBHOOK_URL is not set; nothing posted.")
-              sys.exit(0)
-
-          if not os.environ.get("TITLE"):
-              # Run by hand: read the issue from GitHub.
-              ask = urllib.request.Request(
-                  "https://api.github.com/repos/{}/issues/{}".format(os.environ["REPO"], os.environ["NUMBER"]),
-                  headers={"Authorization": "Bearer " + os.environ["TOKEN"],
-                           "Accept": "application/vnd.github+json", "User-Agent": "issue-to-discord"})
-              with urllib.request.urlopen(ask) as response:
-                  issue = json.load(response)
-              if "pull_request" in issue:
-                  print("#{} is a pull request, not an issue; nothing posted.".format(os.environ["NUMBER"]))
-                  sys.exit(0)
-              os.environ.update(TITLE=issue["title"], BODY=issue.get("body") or "",
-                                LINK=issue["html_url"], AUTHOR=issue["user"]["login"])
-
-          def cut(text, limit):
-              return text if len(text) <= limit else text[:limit - 1] + "…"
-
-          head = "**Issue #{}** by {}\n<{}>\n\n".format(
-              os.environ["NUMBER"], os.environ["AUTHOR"], os.environ["LINK"])
-          body = (os.environ.get("BODY") or "").strip() or "(no description)"
-          payload = {
-              "thread_name": cut("#{} {}".format(os.environ["NUMBER"], os.environ["TITLE"]), 100),
-              "content": head + cut(body, 2000 - len(head)),
-              "allowed_mentions": {"parse": []},
-          }
-          if os.environ.get("TAG_ID"):
-              payload["applied_tags"] = [os.environ["TAG_ID"]]
-
-          request = urllib.request.Request(
-              webhook + ("&" if "?" in webhook else "?") + "wait=true",
-              data=json.dumps(payload).encode("utf-8"),
-              headers={"Content-Type": "application/json", "User-Agent": "issue-to-discord"},
-              method="POST")
-          try:
-              with urllib.request.urlopen(request) as response:
-                  print("Posted to Discord:", response.status)
-          except urllib.error.HTTPError as error:
-              print("Discord refused the post:", error.code, error.read().decode("utf-8", "replace"))
-              sys.exit(1)
+        run: python3 .github/scripts/issue-to-discord.py
