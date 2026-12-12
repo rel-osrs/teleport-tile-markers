@@ -1,4 +1,5 @@
 # Posts each new issue to a Discord forum channel as its own forum post.
+# Actions tab -> Issue to Discord -> Run workflow posts an existing issue by number.
 # Not part of the plugin: the Plugin Hub builds only the Gradle project.
 #
 # Setup (repository Settings -> Secrets and variables -> Actions):
@@ -9,8 +10,15 @@ name: Issue to Discord
 on:
   issues:
     types: [opened]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number to post
+        required: true
+        type: number
 
-permissions: {}
+permissions:
+  issues: read
 
 jobs:
   post:
@@ -20,11 +28,13 @@ jobs:
         env:
           WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
           TAG_ID: ${{ vars.DISCORD_FORUM_TAG_ID }}
-          NUMBER: ${{ github.event.issue.number }}
+          NUMBER: ${{ github.event.issue.number || inputs.issue }}
           TITLE: ${{ github.event.issue.title }}
           BODY: ${{ github.event.issue.body }}
           LINK: ${{ github.event.issue.html_url }}
           AUTHOR: ${{ github.event.issue.user.login }}
+          REPO: ${{ github.repository }}
+          TOKEN: ${{ github.token }}
         shell: python3 {0}
         run: |
           import json, os, sys, urllib.request
@@ -33,6 +43,20 @@ jobs:
           if not webhook:
               print("DISCORD_WEBHOOK_URL is not set; nothing posted.")
               sys.exit(0)
+
+          if not os.environ.get("TITLE"):
+              # Run by hand: read the issue from GitHub.
+              ask = urllib.request.Request(
+                  "https://api.github.com/repos/{}/issues/{}".format(os.environ["REPO"], os.environ["NUMBER"]),
+                  headers={"Authorization": "Bearer " + os.environ["TOKEN"],
+                           "Accept": "application/vnd.github+json", "User-Agent": "issue-to-discord"})
+              with urllib.request.urlopen(ask) as response:
+                  issue = json.load(response)
+              if "pull_request" in issue:
+                  print("#{} is a pull request, not an issue; nothing posted.".format(os.environ["NUMBER"]))
+                  sys.exit(0)
+              os.environ.update(TITLE=issue["title"], BODY=issue.get("body") or "",
+                                LINK=issue["html_url"], AUTHOR=issue["user"]["login"])
 
           def cut(text, limit):
               return text if len(text) <= limit else text[:limit - 1] + "…"
