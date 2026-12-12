@@ -47,7 +47,7 @@ def save_thread(number, thread):
         threads, sha = load_threads()
         threads[str(number)] = thread
         text = json.dumps(threads, indent=1, sort_keys=True) + "\n"
-        body = {"message": "Issue #{} is Discord post {}".format(number, thread), "branch": BRANCH,
+        body = {"message": "Issue {} is Discord post {}".format(number, thread), "branch": BRANCH,  # no "#": that would link the issue
                 "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
         if sha:
             body["sha"] = sha
