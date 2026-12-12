@@ -1,0 +1,61 @@
+# Posts each new issue to a Discord forum channel as its own forum post.
+# Not part of the plugin: the Plugin Hub builds only the Gradle project.
+#
+# Setup (repository Settings -> Secrets and variables -> Actions):
+#   Secret   DISCORD_WEBHOOK_URL    the forum channel's webhook URL (required)
+#   Variable DISCORD_FORUM_TAG_ID   a forum tag id to put on each post (optional)
+name: Issue to Discord
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post the issue to the Discord forum
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TAG_ID: ${{ vars.DISCORD_FORUM_TAG_ID }}
+          NUMBER: ${{ github.event.issue.number }}
+          TITLE: ${{ github.event.issue.title }}
+          BODY: ${{ github.event.issue.body }}
+          LINK: ${{ github.event.issue.html_url }}
+          AUTHOR: ${{ github.event.issue.user.login }}
+        shell: python3 {0}
+        run: |
+          import json, os, sys, urllib.request
+
+          webhook = os.environ.get("WEBHOOK", "")
+          if not webhook:
+              print("DISCORD_WEBHOOK_URL is not set; nothing posted.")
+              sys.exit(0)
+
+          def cut(text, limit):
+              return text if len(text) <= limit else text[:limit - 1] + "…"
+
+          head = "**Issue #{}** by {}\n<{}>\n\n".format(
+              os.environ["NUMBER"], os.environ["AUTHOR"], os.environ["LINK"])
+          body = (os.environ.get("BODY") or "").strip() or "(no description)"
+          payload = {
+              "thread_name": cut("#{} {}".format(os.environ["NUMBER"], os.environ["TITLE"]), 100),
+              "content": head + cut(body, 2000 - len(head)),
+              "allowed_mentions": {"parse": []},
+          }
+          if os.environ.get("TAG_ID"):
+              payload["applied_tags"] = [os.environ["TAG_ID"]]
+
+          request = urllib.request.Request(
+              webhook + ("&" if "?" in webhook else "?") + "wait=true",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json", "User-Agent": "issue-to-discord"},
+              method="POST")
+          try:
+              with urllib.request.urlopen(request) as response:
+                  print("Posted to Discord:", response.status)
+          except urllib.error.HTTPError as error:
+              print("Discord refused the post:", error.code, error.read().decode("utf-8", "replace"))
+              sys.exit(1)
